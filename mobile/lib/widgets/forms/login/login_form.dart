@@ -15,6 +15,7 @@ import 'package:immich_mobile/entities/store.entity.dart';
 import 'package:immich_mobile/extensions/build_context_extensions.dart';
 import 'package:immich_mobile/generated/translations.g.dart';
 import 'package:immich_mobile/infrastructure/repositories/settings.repository.dart';
+import 'package:immich_mobile/models/auth/login_response.model.dart';
 import 'package:immich_mobile/providers/auth.provider.dart';
 import 'package:immich_mobile/providers/background_sync.provider.dart';
 import 'package:immich_mobile/providers/feature_message.provider.dart';
@@ -262,7 +263,14 @@ class LoginForm extends HookConsumerWidget {
           return;
         }
 
-        if (result.shouldChangePassword && !result.isAdmin) {
+        if (result.switched) {
+          // A new account was added and the app is rebuilding against its
+          // database; the splash screen resumes the session from there.
+          return;
+        }
+
+        final loginResponse = result.response;
+        if (loginResponse.shouldChangePassword && !loginResponse.isAdmin) {
           unawaited(context.pushRoute(const ChangePasswordRoute()));
         } else {
           await ref.read(galleryPermissionNotifier.notifier).requestGalleryPermission();
@@ -365,11 +373,25 @@ class LoginForm extends HookConsumerWidget {
 
           log.info("Finished OAuth login with response: ${loginResponseDto.userEmail}");
 
-          final isSuccess = await ref
-              .read(authProvider.notifier)
-              .saveAuthInfo(accessToken: loginResponseDto.accessToken);
+          final result = await ref.read(authProvider.notifier).completeLogin(
+            LoginResponse(
+              accessToken: loginResponseDto.accessToken,
+              isAdmin: loginResponseDto.isAdmin,
+              name: loginResponseDto.name,
+              profileImagePath: loginResponseDto.profileImagePath,
+              shouldChangePassword: loginResponseDto.shouldChangePassword,
+              userEmail: loginResponseDto.userEmail,
+              userId: loginResponseDto.userId,
+            ),
+          );
 
-          if (isSuccess && context.mounted) {
+          if (result.switched) {
+            // A new account was added and the app is rebuilding against its
+            // database; the splash screen resumes the session from there.
+            return;
+          }
+
+          if (result.authenticated && context.mounted) {
             await ref.read(galleryPermissionNotifier.notifier).requestGalleryPermission();
             if (isSyncRemoteDeletionsMode()) {
               await getManageMediaPermission();

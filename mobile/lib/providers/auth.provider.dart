@@ -3,12 +3,14 @@ import 'dart:convert';
 import 'package:flutter_udid/flutter_udid.dart';
 import 'package:hooks_riverpod/hooks_riverpod.dart';
 import 'package:immich_mobile/constants/constants.dart';
+import 'package:immich_mobile/domain/models/account.model.dart';
 import 'package:immich_mobile/domain/models/store.model.dart';
 import 'package:immich_mobile/domain/models/user.model.dart';
 import 'package:immich_mobile/domain/services/user.service.dart';
 import 'package:immich_mobile/entities/store.entity.dart';
 import 'package:immich_mobile/models/auth/auth_state.model.dart';
 import 'package:immich_mobile/models/auth/login_response.model.dart';
+import 'package:immich_mobile/providers/account.provider.dart';
 import 'package:immich_mobile/providers/api.provider.dart';
 import 'package:immich_mobile/providers/infrastructure/settings.provider.dart';
 import 'package:immich_mobile/providers/infrastructure/user.provider.dart';
@@ -32,6 +34,23 @@ final authProvider = StateNotifierProvider<AuthNotifier, AuthState>((ref) {
     ref,
   );
 });
+
+/// Outcome of a successful login: the server response, plus whether the login
+/// moved the app onto a different account's database.
+///
+/// When [switched] is true the app is rebuilding against the new account and
+/// the caller must not keep using its `ref`; the splash screen resumes the
+/// session for the new account.
+class LoginResult {
+  const LoginResult({required this.response, required this.switched, required this.authenticated});
+
+  final LoginResponse response;
+  final bool switched;
+
+  /// Whether the session was established locally. Always true when [switched],
+  /// because the splash screen establishes it after the rebuild.
+  final bool authenticated;
+}
 
 class AuthNotifier extends StateNotifier<AuthState> {
   final AuthService _authService;
@@ -80,13 +99,60 @@ class AuthNotifier extends StateNotifier<AuthState> {
     }
   }
 
-  Future<LoginResponse> login(String email, String password) async {
+  Future<LoginResult> login(String email, String password) async {
     final response = await _authService.login(email, password);
-    await saveAuthInfo(accessToken: response.accessToken);
-    return response;
+    return completeLogin(response);
+  }
+
+  /// Finishes a login that already produced an [LoginResponse], e.g. from the
+  /// password form or the OAuth flow: records the account and, if it lives in a
+  /// different database, switches to it.
+  Future<LoginResult> completeLogin(LoginResponse response) async {
+    final before = _ref.read(activeAccountProvider);
+    await _registerAccount(response);
+    final after = _ref.read(activeAccountProvider);
+
+    // A login lands on a new database only when it is not the first account and
+    // it is not the account that is already active. The first account adopts
+    // the legacy database, so it never switches.
+    final switched = before != null && after != null && after.databaseName != before.databaseName;
+    bool authenticated;
+    if (switched) {
+      await _ref.read(accountSwitchProvider)(after.databaseName);
+      authenticated = true;
+    } else {
+      authenticated = await saveAuthInfo(accessToken: response.accessToken);
+    }
+
+    return LoginResult(response: response, switched: switched, authenticated: authenticated);
+  }
+
+  /// Records the just-logged-in user in the account registry, so it can be
+  /// switched back to later. The database name is assigned by the service.
+  Future<void> _registerAccount(LoginResponse response) async {
+    final endpoint = Store.tryGet(StoreKey.serverEndpoint);
+    if (endpoint == null || endpoint.isEmpty) {
+      _log.warning('Cannot register account: no server endpoint is stored');
+      return;
+    }
+
+    final account = Account(
+      id: Account.idFor(serverEndpoint: endpoint, userId: response.userId),
+      serverUrl: Store.tryGet(StoreKey.serverUrl) ?? '',
+      serverEndpoint: endpoint,
+      userId: response.userId,
+      email: response.userEmail,
+      name: response.name,
+      accessToken: response.accessToken,
+      databaseName: '',
+      profileImagePath: response.profileImagePath,
+      isAdmin: response.isAdmin,
+    );
+    await _ref.read(accountRegistryProvider.notifier).addAccount(account);
   }
 
   Future<void> logout() async {
+    final active = _ref.read(activeAccountProvider);
     try {
       await _secureStorageService.delete(kSecuredPinCode);
       await _widgetService.clearCredentials();
@@ -96,6 +162,12 @@ class AuthNotifier extends StateNotifier<AuthState> {
       _ref.read(foregroundUploadServiceProvider).cancel();
     } finally {
       await _cleanUp();
+      // Signing out only forgets the active account; any other account stays
+      // signed in and becomes active, or the app falls back to the login page.
+      if (active != null) {
+        await _ref.read(accountRegistryProvider.notifier).removeAccount(active.id);
+        await _ref.read(accountSwitchProvider)(_ref.read(activeAccountProvider)?.databaseName);
+      }
     }
   }
 

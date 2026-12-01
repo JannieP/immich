@@ -11,10 +11,16 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_displaymode/flutter_displaymode.dart';
 import 'package:flutter_local_notifications/flutter_local_notifications.dart';
+import 'package:flutter_secure_storage/flutter_secure_storage.dart';
 import 'package:hooks_riverpod/hooks_riverpod.dart';
+import 'package:immich_mobile/account_scope.dart';
 import 'package:immich_mobile/constants/constants.dart';
 import 'package:immich_mobile/constants/locales.dart';
+import 'package:immich_mobile/domain/models/account.model.dart';
+import 'package:immich_mobile/domain/models/store.model.dart';
+import 'package:immich_mobile/domain/services/account.service.dart';
 import 'package:immich_mobile/domain/services/background_worker.service.dart';
+import 'package:immich_mobile/entities/store.entity.dart';
 import 'package:immich_mobile/extensions/build_context_extensions.dart';
 import 'package:immich_mobile/generated/codegen_loader.g.dart';
 import 'package:immich_mobile/generated/translations.g.dart';
@@ -23,13 +29,13 @@ import 'package:immich_mobile/pages/common/splash_screen.page.dart';
 import 'package:immich_mobile/platform/background_worker_lock_api.g.dart';
 import 'package:immich_mobile/providers/app_life_cycle.provider.dart';
 import 'package:immich_mobile/providers/asset_viewer/share_intent_upload.provider.dart';
-import 'package:immich_mobile/providers/infrastructure/db.provider.dart';
 import 'package:immich_mobile/providers/infrastructure/platform.provider.dart';
 import 'package:immich_mobile/providers/infrastructure/settings.provider.dart';
 import 'package:immich_mobile/providers/locale_provider.dart';
 import 'package:immich_mobile/providers/routes.provider.dart';
 import 'package:immich_mobile/providers/theme.provider.dart';
 import 'package:immich_mobile/providers/view_intent/view_intent_handler.provider.dart';
+import 'package:immich_mobile/repositories/secure_storage.repository.dart';
 import 'package:immich_mobile/routing/app_navigation_observer.dart';
 import 'package:immich_mobile/routing/router.dart';
 import 'package:immich_mobile/services/deep_link.service.dart';
@@ -51,15 +57,66 @@ void main() async {
     ImmichWidgetsBinding();
     unawaited(BackgroundWorkerLockService(BackgroundWorkerLockApi()).lock());
     await EasyLocalization.ensureInitialized();
-    final (drift, _) = await Bootstrap.initDomain();
+
+    // The account registry decides which database to open. With no accounts yet
+    // (a fresh install, or one that predates multi-account) this is the legacy
+    // single-account database, so existing installs boot exactly as before.
+    final accountService = AccountService(const SecureStorageRepository(FlutterSecureStorage()));
+    final registry = await accountService.load();
+    final activeAccount = registry.active;
+
+    final (drift, logDb) = await Bootstrap.initDomain(databaseName: activeAccount?.databaseName);
     await initApp();
     // Warm-up isolate pool for worker manager
     await workerManagerPatch.init(dynamicSpawning: true, isolatesCount: max(Platform.numberOfProcessors - 1, 5));
     await migrateDatabaseIfNeeded(drift);
 
-    runApp(ProviderScope(overrides: [driftProvider.overrideWith(driftOverride(drift))], child: const MainWidget()));
+    // An install that predates multi-account has a session but no registry
+    // entry. Adopt it as the first account so it shows up in the switcher.
+    if (registry.isEmpty) {
+      await _adoptLegacySession(accountService);
+    }
+    final initialDatabaseName = (await accountService.load()).active?.databaseName;
+
+    runApp(
+      AccountScope(
+        accountService: accountService,
+        initialDatabaseName: initialDatabaseName,
+        initialDrift: drift,
+        initialLogDb: logDb,
+        child: const MainWidget(),
+      ),
+    );
   } catch (error, stack) {
     runApp(BootstrapErrorWidget(error: error.toString(), stack: stack.toString()));
+  }
+}
+
+/// Records the session an existing single-account install already holds as the
+/// first account, so it can be switched away from and back to. A no-op when
+/// there is nothing to adopt.
+Future<void> _adoptLegacySession(AccountService accountService) async {
+  try {
+    final token = Store.tryGet(StoreKey.accessToken);
+    final endpoint = Store.tryGet(StoreKey.serverEndpoint);
+    final user = Store.tryGet(StoreKey.currentUser);
+    if (token == null || token.isEmpty || endpoint == null || endpoint.isEmpty || user == null) {
+      return;
+    }
+
+    await accountService.addAccount(
+      Account.fromLegacy(
+        serverUrl: Store.tryGet(StoreKey.serverUrl) ?? '',
+        serverEndpoint: endpoint,
+        accessToken: token,
+        userId: user.id,
+        email: user.email,
+        name: user.name,
+        isAdmin: user.isAdmin,
+      ),
+    );
+  } catch (error) {
+    dPrint(() => 'Could not adopt the existing session as an account: $error');
   }
 }
 
@@ -223,7 +280,12 @@ class ImmichAppState extends ConsumerState<ImmichApp> with WidgetsBindingObserve
     unawaited(initApp().then((_) => dPrint(() => "App Init Completed")));
     WidgetsBinding.instance.addPostFrameCallback((_) {
       // needs to be delayed so that EasyLocalization is working
-      unawaited(ref.read(backgroundWorkerFgServiceProvider).enable());
+      final fgService = ref.read(backgroundWorkerFgServiceProvider);
+      unawaited(fgService.enable());
+      // Re-apply the active account's backup settings. They live in the
+      // account's database, so after a switch the native schedule would
+      // otherwise keep the previous account's delay and charging rules.
+      unawaited(fgService.configure());
       if (Platform.isAndroid) {
         unawaited(
           ref

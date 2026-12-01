@@ -39,6 +39,13 @@ class SettingsRepository extends CachedKeyValueRepository<SettingsKey, AppConfig
     }
   }
 
+  /// Drops the cached instance so the next [ensureInitialized] binds to a new
+  /// database, without touching the database itself. Used when switching
+  /// accounts, where the previous account's settings must not be cleared.
+  static void resetInstance() {
+    _instance = null;
+  }
+
   @override
   List<SettingsKey> get keys => SettingsKey.values;
 

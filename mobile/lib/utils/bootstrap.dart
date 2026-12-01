@@ -47,9 +47,14 @@ void configureFileDownloaderNotifications() {
 }
 
 abstract final class Bootstrap {
-  static Future<(Drift, DriftLogger)> initDomain({bool listenStoreUpdates = true, bool shouldBufferLogs = true}) async {
+  static Future<(Drift, DriftLogger)> initDomain({
+    bool listenStoreUpdates = true,
+    bool shouldBufferLogs = true,
+    String? databaseName,
+  }) async {
     await configureSqliteCache();
-    final (db, updatePool) = await openSqliteConnectionWithUpdatePool(name: 'immich');
+    // A null name is the database every install used before multi-account.
+    final (db, updatePool) = await openSqliteConnectionWithUpdatePool(name: databaseName ?? 'immich');
     final drift = Drift.sqlite(db, updatePool);
     final StoreRepository storeRepo = StoreRepository(drift);
 

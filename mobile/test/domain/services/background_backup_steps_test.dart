@@ -1,5 +1,9 @@
+import 'dart:io';
+
 import 'package:flutter_test/flutter_test.dart';
 import 'package:immich_mobile/domain/services/background_backup_steps.dart';
+import 'package:immich_mobile/domain/services/background_sync_retry.dart';
+import 'package:openapi/api.dart';
 
 void main() {
   late List<String> calls;
@@ -19,6 +23,7 @@ void main() {
     Future<bool> Function()? hasSomethingToUpload,
     Future<bool> Function()? syncRemote,
     Future<void> Function()? hash,
+    void Function(Object error, StackTrace stack)? onPreSyncFailed,
   }) {
     return runBackgroundBackup(
       syncLocal: () => step('local sync'),
@@ -37,6 +42,7 @@ void main() {
           },
       backup: () => step('backup'),
       isCancelled: () => cancelled,
+      onPreSyncFailed: onPreSyncFailed,
     );
   }
 
@@ -221,31 +227,94 @@ void main() {
       expect(syncs, 2);
     });
 
-    test('does not back up when the remote sync did not succeed', () async {
+    test('backs up even when the remote sync did not succeed', () async {
+      // The upload is what wakes a server that stopped when idle, and the
+      // server rejects a duplicate by checksum. A sync that could not run is
+      // not a reason to leave a picture on the phone for another hour.
       remoteSyncSucceeds = false;
 
       final outcome = await run();
 
-      expect(outcome, BackgroundBackupOutcome.remoteSyncFailed);
-      expect(calls, ['local sync', 'hash', 'anything to upload?', 'remote sync']);
+      expect(outcome, BackgroundBackupOutcome.backedUp);
+      expect(calls, ['local sync', 'hash', 'anything to upload?', 'remote sync', 'backup', 'remote sync']);
     });
 
-    test('lets a failing remote sync fail the run, without backing up', () async {
-      await expectLater(
-        run(
-          syncRemote: () async {
-            await step('remote sync');
-            throw StateError('server unreachable');
-          },
-        ),
-        throwsStateError,
+    test('reports a failing remote sync and still backs up', () async {
+      Object? reported;
+
+      final outcome = await run(
+        syncRemote: () async {
+          await step('remote sync');
+          throw StateError('server unreachable');
+        },
+        onPreSyncFailed: (error, _) => reported = error,
       );
 
-      expect(calls, isNot(contains('backup')));
+      expect(outcome, BackgroundBackupOutcome.backedUp);
+      expect(reported, isStateError);
+      expect(calls, ['local sync', 'hash', 'anything to upload?', 'remote sync', 'backup', 'remote sync']);
+    });
+
+    test('retries an unreachable server and then backs up', () async {
+      var attempts = 0;
+
+      final outcome = await runBackgroundBackup(
+        syncLocal: () => step('local sync'),
+        hash: () => step('hash'),
+        hasSomethingToUpload: () async {
+          await step('anything to upload?');
+          return true;
+        },
+        syncRemote: () => retryRemoteSync(
+          sync: () async {
+            await step('remote sync');
+            if (++attempts < 3) {
+              throw ApiException.withInner(
+                400,
+                'Socket operation failed',
+                const SocketException('Connection refused'),
+                StackTrace.empty,
+              );
+            }
+            return true;
+          },
+          isCancelled: () => cancelled,
+          sleep: (_) async {},
+        ),
+        backup: () => step('backup'),
+        isCancelled: () => cancelled,
+      );
+
+      expect(outcome, BackgroundBackupOutcome.backedUp);
+      // Three attempts to wake the server, then one more after the backup.
+      expect(attempts, 4);
+      expect(calls, [
+        'local sync',
+        'hash',
+        'anything to upload?',
+        'remote sync',
+        'remote sync',
+        'remote sync',
+        'backup',
+        'remote sync',
+      ]);
     });
   });
 
   group('a background run that is cancelled', () {
+    test('during the remote sync, does not back up', () async {
+      final outcome = await run(
+        syncRemote: () async {
+          await step('remote sync');
+          cancelled = true;
+          throw StateError('cancelled');
+        },
+      );
+
+      expect(outcome, BackgroundBackupOutcome.cancelled);
+      expect(calls, ['local sync', 'hash', 'anything to upload?', 'remote sync']);
+    });
+
     test('during the local sync, does nothing more', () async {
       cancelAfter = 'local sync';
 

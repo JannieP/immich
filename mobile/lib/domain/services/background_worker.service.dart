@@ -1,5 +1,4 @@
 import 'dart:async';
-import 'dart:convert';
 import 'dart:io';
 import 'dart:ui';
 
@@ -12,6 +11,7 @@ import 'package:immich_mobile/data/db/main/database.dart';
 import 'package:immich_mobile/domain/models/account.model.dart';
 import 'package:immich_mobile/domain/services/account.service.dart';
 import 'package:immich_mobile/domain/services/background_backup_steps.dart';
+import 'package:immich_mobile/domain/services/background_sync_retry.dart';
 import 'package:immich_mobile/domain/services/hash.service.dart';
 import 'package:immich_mobile/domain/services/local_sync.service.dart';
 import 'package:immich_mobile/domain/services/log.service.dart';
@@ -38,7 +38,6 @@ import 'package:immich_mobile/utils/bootstrap.dart';
 import 'package:immich_mobile/utils/debug_print.dart';
 import 'package:immich_mobile/wm_executor.dart';
 import 'package:logging/logging.dart';
-import 'package:openapi/api.dart';
 
 class BackgroundWorkerFgService {
   final BackgroundWorkerFgHostApi _foregroundHostApi;
@@ -198,6 +197,9 @@ class AccountBackupRunner {
         // The token as well as the flag: a backup that ran out of time has
         // completed the token, and there is nothing left to do after it.
         isCancelled: () => _isCleanedUp || _cancellationToken.isCompleted,
+        onPreSyncFailed: (error, stack) {
+          _logger.warning("Could not sync before the backup, uploading anyway", error, stack);
+        },
         onFollowUpSyncFailed: (error, stack) {
           _logger.warning("Could not sync after the backup, the next run will", error, stack);
         },
@@ -222,8 +224,6 @@ class AccountBackupRunner {
 
       if (outcome == BackgroundBackupOutcome.nothingToUpload) {
         _logger.info("Nothing to upload, so the server was not contacted");
-      } else if (outcome == BackgroundBackupOutcome.remoteSyncFailed) {
-        _logger.warning("Remote sync did not complete successfully, skipping backup");
       }
     } catch (error, stack) {
       _logger.severe("Failed to complete $debugLabel", error, stack);
@@ -317,61 +317,18 @@ class AccountBackupRunner {
     );
   }
 
-  /// Status codes that mean "not now" rather than "no".
-  static const _transientSyncStatus = {429, 502, 503, 504};
-
-  /// How long to wait when the server does not say.
-  static const _defaultSyncRetryDelay = Duration(seconds: 15);
-
-  /// How many times to ask before giving up on this run.
-  static const _remoteSyncAttempts = 4;
-
-  /// The server's own answer to "when should I come back", if it gave one.
-  Duration? _retryHint(ApiException error) {
-    final body = error.message;
-    if (body == null) {
-      return null;
-    }
-    try {
-      final decoded = jsonDecode(body);
-      if (decoded is Map<String, dynamic>) {
-        final seconds = decoded['retry_after_seconds'];
-        if (seconds is num && seconds > 0) {
-          return Duration(seconds: seconds.round());
-        }
-      }
-    } catch (_) {
-      // Not JSON, or not a shape we know about. The default applies.
-    }
-    return null;
-  }
-
   /// Remote sync, retried while the server is merely unavailable.
   ///
-  /// A server that is restarting, or being woken on demand behind a proxy,
-  /// answers 503 for the first half minute and often says when it expects to be
-  /// ready. Treating that as permanent costs an entire backup cycle, because
-  /// the periodic worker only runs once an hour -- and by the time it runs
-  /// again the server has usually gone back to sleep, so the backup never
-  /// happens at all rather than merely happening late.
-  Future<bool> _remoteSyncWithRetry() async {
-    for (var attempt = 1; attempt <= _remoteSyncAttempts; attempt++) {
-      try {
-        return await _remoteSyncService.sync();
-      } on ApiException catch (error) {
-        final isLastAttempt = attempt == _remoteSyncAttempts;
-        if (isLastAttempt || _isCleanedUp || !_transientSyncStatus.contains(error.code)) {
-          rethrow;
-        }
-        final delay = _retryHint(error) ?? _defaultSyncRetryDelay;
-        _logger.info(
-          "Remote sync got ${error.code} on attempt $attempt of $_remoteSyncAttempts, "
-          "retrying in ${delay.inSeconds}s",
-        );
-        await Future.delayed(delay);
-      }
-    }
-    return false;
+  /// A server that is restarting, being woken on demand, or briefly overloaded
+  /// may answer "not now" for a while. The generated client reports an
+  /// unreachable server as a 400 with the socket error attached, so
+  /// [retryRemoteSync] covers both that and a real 503 from a proxy.
+  Future<bool> _remoteSyncWithRetry() {
+    return retryRemoteSync(
+      sync: _remoteSyncService.sync,
+      isCancelled: () => _isCleanedUp,
+      onRetry: (message) => _logger.info(message),
+    );
   }
 
   Future<void> _hashAssets({Duration? timeout}) async {
@@ -464,10 +421,7 @@ class BackgroundWorkerBgService extends BackgroundWorkerFlutterApi {
   @override
   Future<void> onAndroidUpload(int? maxMinutes) async {
     final deadline = maxMinutes == null ? null : DateTime.now().add(Duration(minutes: maxMinutes));
-    await _runAll(
-      debugLabel: 'Android background upload',
-      run: (runner) => runner.runAndroid(_minutesUntil(deadline)),
-    );
+    await _runAll(debugLabel: 'Android background upload', run: (runner) => runner.runAndroid(_minutesUntil(deadline)));
   }
 
   @override

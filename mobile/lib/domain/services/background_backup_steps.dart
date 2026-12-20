@@ -7,9 +7,6 @@ enum BackgroundBackupOutcome {
   /// the phone's own database knows. The server was not contacted.
   nothingToUpload,
 
-  /// There was something to send, but syncing with the server did not succeed.
-  remoteSyncFailed,
-
   /// The backup step ran.
   backedUp,
 }
@@ -63,6 +60,11 @@ Future<bool> somethingToUpload({
 /// other way, such as an asset deleted on the server. That arrives the next
 /// time the app is opened, or the next time a run has something to send.
 ///
+/// The sync before the backup is best-effort. The upload is what wakes a
+/// server that stops when idle, and the server rejects duplicates by checksum,
+/// so a failed sync must not leave a picture stranded on the phone for another
+/// hour. A failure is reported, then the run carries on to the upload.
+///
 /// Kept apart from the service that owns the Flutter engine so that the order
 /// can be tested without one.
 Future<BackgroundBackupOutcome> runBackgroundBackup({
@@ -72,6 +74,7 @@ Future<BackgroundBackupOutcome> runBackgroundBackup({
   required Future<bool> Function() syncRemote,
   required Future<void> Function() backup,
   required bool Function() isCancelled,
+  void Function(Object error, StackTrace stack)? onPreSyncFailed,
   void Function(Object error, StackTrace stack)? onFollowUpSyncFailed,
 }) async {
   await syncLocal();
@@ -92,8 +95,21 @@ Future<BackgroundBackupOutcome> runBackgroundBackup({
 
   // The first use of the network. The upload re-reads its candidates after
   // this, so anything the sync shows the server to have already is not sent.
-  if (!await syncRemote()) {
-    return BackgroundBackupOutcome.remoteSyncFailed;
+  // That is the good case. When the server is asleep and the sync cannot wake
+  // it, the upload is the next request that can, and the server dedups it.
+  try {
+    if (!await syncRemote()) {
+      onPreSyncFailed?.call(StateError('Remote sync did not complete successfully'), StackTrace.current);
+    }
+  } catch (error, stack) {
+    if (isCancelled()) {
+      return BackgroundBackupOutcome.cancelled;
+    }
+    onPreSyncFailed?.call(error, stack);
+  }
+
+  if (isCancelled()) {
+    return BackgroundBackupOutcome.cancelled;
   }
 
   await backup();
